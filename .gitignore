@@ -43,6 +43,15 @@ tensorboard/
 samples/
 generated/
 outputs/
+samples-vdiff_ckpt60000/
+samples-vdiff_ckpt80000/
+samples-vdiff_ckpt100000/
+samples-vdiff_ema_ckpt60000/
+samples-vdiff_ema_ckpt80000/
+samples-vdiff_ema_final_model/
+samples-vdiff_final/
+samples-vdiff_ema/
+
 
 # Data (auto-downloaded)
 data/datasets/

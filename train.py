@@ -21,6 +21,20 @@ from src.base_model import BaseScheduler, BaseGenerativeModel
 from custom_model import create_custom_model
 
 
+# =========================
+# EMA helper
+# =========================
+
+@torch.no_grad()
+def ema_update(ema_model, model, decay: float):
+    """
+    Exponential Moving Average update:
+      ema = decay * ema + (1 - decay) * online
+    """
+    for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+        p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
+
+
 def train_model(
     model,
     train_iterator,
@@ -30,13 +44,15 @@ def train_model(
     device="cpu",
     log_interval=500,
     save_interval=10000,
-    model_config=None
+    model_config=None,
+    ema_model=None,
+    ema_decay=None,
 ):
     """
     Train a generative model.
     
     Args:
-        model: Generative model to train
+        model: Online generative model to train
         train_iterator: Training data iterator
         num_iterations: Number of training iterations
         lr: Learning rate
@@ -45,13 +61,15 @@ def train_model(
         log_interval: Interval for logging
         save_interval: Interval for saving checkpoints and samples
         model_config: Model configuration dictionary to save with checkpoints
+        ema_model: EMA shadow copy of the model (optional but recommended)
+        ema_decay: EMA decay rate (e.g., 0.999 or 0.9995)
     """
     
     # Create save directory
     save_dir = Path(save_dir)
     save_dir.mkdir(exist_ok=True, parents=True)
     
-    # Create optimizer
+    # Create optimizer (only train the online model)
     optimizer = optim.Adam(model.network.parameters(), lr=lr)
     
     # Save training configuration
@@ -75,6 +93,8 @@ def train_model(
     print(f"Save directory: {save_dir}")
     
     model.train()
+    if ema_model is not None:
+        ema_model.train()
     
     pbar = tqdm(range(num_iterations), desc="Training")
     
@@ -83,7 +103,8 @@ def train_model(
         data = next(train_iterator)
         data = data.to(device)
         
-        # Generate noise
+        # Noise argument is ignored by our current v-pred implementation,
+        # but the base API expects it, so we just pass a tensor of same shape.
         noise = data.clone()
         
         # Compute loss
@@ -101,6 +122,10 @@ def train_model(
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+
+        # EMA update AFTER optimizer step
+        if ema_model is not None and ema_decay is not None:
+            ema_update(ema_model, model, ema_decay)
         
         train_losses.append(loss.item())
         
@@ -126,30 +151,38 @@ def train_model(
             except Exception as e:
                 print(f"Warning: Could not save training curve: {e}")
         
+        # Periodic checkpoint + sample generation
         if (iteration + 1) % save_interval == 0:
+            # Which model to save / sample from? Prefer EMA if available.
+            model_to_save = ema_model if ema_model is not None else model
+            model_to_sample = model_to_save
+            
             # Save checkpoint
             checkpoint_path = save_dir / f"checkpoint_iter_{iteration+1}.pt"
-            save_model(model, str(checkpoint_path), model_config)
+            save_model(model_to_save, str(checkpoint_path), model_config)
             print(f"\n  Checkpoint saved: {checkpoint_path}")
             print(f"  Config saved: {checkpoint_path.parent / 'model_config.json'}")
         
             # Generate samples
             print("\n  Generating samples...")
-            model.eval()
+            model_to_sample.eval()
             shape = (4, 3, 64, 64)
-            samples = model.sample(shape, 
-                                    num_inference_timesteps=20)
-            model.train()
+            samples = model_to_sample.sample(
+                shape,
+                num_inference_timesteps=20
+            )
+            model_to_sample.train()
             
             # Save samples
             pil_images = tensor_to_pil_image(samples)
             for i, img in enumerate(pil_images):
                 img.save(save_dir / f"iter={iteration+1}_sample_{i}.png")
-                
-    # Save final model
+    
+    # Save final model (again, prefer EMA weights)
     final_path = save_dir / "final_model.pt"
     try:
-        save_model(model, str(final_path), model_config)
+        model_to_save = ema_model if ema_model is not None else model
+        save_model(model_to_save, str(final_path), model_config)
         print(f"Final model saved: {final_path}")
         print(f"Config saved: {final_path.parent / 'model_config.json'}")
     except Exception as e:
@@ -178,10 +211,11 @@ def main(args):
     # Prepare kwargs for create_custom_model from args
     model_kwargs = {}
     # Pass all custom arguments except training-specific ones
-    # Network hyperparameters (ch, ch_mult, attn, num_res_blocks, dropout) are FIXED
-    # Students can add their own custom arguments for scheduler/model configuration
-    excluded_keys = ['device', 'batch_size', 'num_iterations', 
-                     'lr', 'save_dir', 'log_interval', 'save_interval', 'seed']
+    excluded_keys = [
+        'device', 'batch_size', 'num_iterations',
+        'lr', 'save_dir', 'log_interval', 'save_interval',
+        'seed', 'ema_decay'  # ema_decay is training-only
+    ]
     for key, value in args.__dict__.items():
         if key not in excluded_keys and value is not None:
             model_kwargs[key] = value
@@ -201,9 +235,13 @@ def main(args):
     except Exception as e:
         print(f"Error creating model: {e}")
         return
-    
+
+    # Create EMA model as a deep copy of the online model
+    ema_model = create_custom_model(device=device, **model_kwargs)
+    ema_model.load_state_dict(model.state_dict())
+    ema_decay = args.ema_decay  # e.g., 0.999
+
     # Prepare model configuration for reproducibility
-    # This will be saved together with each checkpoint
     model_config = {
         'model_type': type(model).__name__,
         'scheduler_type': type(model.scheduler).__name__,
@@ -236,7 +274,9 @@ def main(args):
         device=device,
         log_interval=args.log_interval,
         save_interval=args.save_interval,
-        model_config=model_config
+        model_config=model_config,
+        ema_model=ema_model,
+        ema_decay=ema_decay,
     )
 
 
@@ -259,20 +299,20 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42,
                        help="Random seed for reproducibility (default: 42)")
 
+    # EMA hyperparameter
+    parser.add_argument("--ema_decay", type=float, default=0.999,
+                       help="EMA decay rate (e.g., 0.999 or 0.9995)")
+
     # Model-specific arguments (students can add more)
     # DO NOT MODIFY THE PROVIDED NETWORK HYPERPARAMETERS 
     # (ch=128, ch_mult=[1,2,2,2], attn=[1], num_res_blocks=4, dropout=0.1)
     parser.add_argument("--use_additional_condition", action="store_true",
-                       help="Use additional condition embedding in U-Net (e.g., step size for Shortcut Models or end timestep for Consistency Trajectory Models)")
+                       help="Use additional condition embedding in U-Net")
     parser.add_argument("--num_train_timesteps", type=int, default=1000,
                        help="Number of training timesteps for scheduler")
     
-    # Students can add their own custom arguments below for their implementation
-    # For example:
-    # parser.add_argument("--sigma_min", type=float, default=0.001, help="Minimum noise level")
-    # parser.add_argument("--ema_decay", type=float, default=0.999, help="EMA decay rate")
-    # etc.
-    
-    args = parser.parse_args()
+    # Students can add their own custom arguments below
+    # e.g. parser.add_argument("--max_train_t_frac", type=float, default=0.9)
 
+    args = parser.parse_args()
     main(args)
